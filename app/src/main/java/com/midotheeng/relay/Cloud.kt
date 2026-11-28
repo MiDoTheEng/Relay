@@ -50,12 +50,16 @@ class Cloud(
     /** Reconnect, e.g. after the shared secret changed or the network came back. */
     fun restart() {
         try { conn?.disconnect() } catch (_: Exception) {}
+        thread?.interrupt()
     }
+
+    private fun nap(ms: Long) { try { Thread.sleep(ms) } catch (_: InterruptedException) {} }
 
     private fun loop() {
         var backoff = 3_000L
         while (alive) {
-            if (!enabled()) { connected = false; Thread.sleep(5_000); continue }
+            // Paused (internet off, or screen off in battery-saver mode): sleep until woken by restart().
+            if (!enabled()) { connected = false; nap(10 * 60_000L); continue }
             try {
                 val topic = keys().topic
                 val s = since().ifEmpty { "10m" }
@@ -82,7 +86,8 @@ class Cloud(
                 conn = null
             }
             if (!alive) break
-            Thread.sleep(backoff)
+            if (!enabled()) continue
+            nap(backoff)
             backoff = (backoff * 2).coerceAtMost(60_000L)
         }
     }

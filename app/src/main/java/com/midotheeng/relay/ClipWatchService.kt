@@ -84,12 +84,13 @@ class ClipWatchService : AccessibilityService() {
             when (e.eventType) {
                 AccessibilityEvent.TYPE_VIEW_CLICKED, AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> {
                     val label = labelOf(e)
-                    AutoLog.lastEvent.value = "tap on “${label.take(30).ifEmpty { "(no label)" }}” in ${appName(e)}"
-                    val viewId = try { e.source?.viewIdResourceName?.lowercase() } catch (_: Exception) { null } ?: ""
-                    val byId = viewId.endsWith("/copy") || viewId.contains("copy")
+                    // Cheap checks first: no app-name lookup or view-tree call on every tap (battery).
+                    AutoLog.lastEvent.value = "tap on “${label.take(30).ifEmpty { "(no label)" }}” in ${e.packageName}"
                     val byLabel = label.length <= 60 && COPY_WORDS.any {
                         label == it || label.startsWith("$it ") || label.endsWith(" $it") || label.contains(" $it ")
                     }
+                    val viewId = if (byLabel) "" else try { e.source?.viewIdResourceName?.lowercase() } catch (_: Exception) { null } ?: ""
+                    val byId = viewId.endsWith("/copy") || viewId.contains("copy")
                     if (byId || byLabel) {
                         note("Tap", e, label.ifEmpty { viewId })
                         trigger(usedSelection = true, where = "tapped “${label.ifEmpty { viewId }}” in ${appName(e)}")

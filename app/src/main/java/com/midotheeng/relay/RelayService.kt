@@ -180,6 +180,41 @@ class RelayService : Service() {
     @Volatile private var udp: DatagramSocket? = null
     private var mcLock: WifiManager.MulticastLock? = null
     private var netCb: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var screenOn = true
+
+    // Battery: Wi-Fi multicast mode, the 1-minute local hello and (in battery-saver mode) the
+    // always-open internet stream only run while the screen is on.
+    private val screenReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    screenOn = true
+                    holdMulticast(true)
+                    if (!cloud.connected) cloud.restart()
+                    sayHello(cloud = false)
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenOn = false
+                    holdMulticast(false)
+                    if (prefs.batterySaver) cloud.restart()
+                }
+            }
+        }
+    }
+
+    private fun holdMulticast(on: Boolean) {
+        try {
+            if (on) {
+                if (mcLock == null) mcLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                    .createMulticastLock("relay").apply { setReferenceCounted(false) }
+                mcLock?.let { if (!it.isHeld) it.acquire() }
+            } else {
+                mcLock?.let { if (it.isHeld) it.release() }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "multicast lock", e)
+        }
+    }
     private lateinit var cloud: Cloud
 
     @Volatile private var keysCache: Pair<String, Keys>? = null
@@ -198,16 +233,12 @@ class RelayService : Service() {
         instance = this
         startFg()
         running.value = true
-        try {
-            mcLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-                .createMulticastLock("relay").apply { setReferenceCounted(false); acquire() }
-        } catch (e: Exception) {
-            Log.w(TAG, "multicast lock", e)
-        }
+        screenOn = (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive
+        holdMulticast(screenOn)
         cloud = Cloud(
             keys = { keys() },
             myId = { prefs.deviceId },
-            enabled = { prefs.useInternet },
+            enabled = { prefs.useInternet && (screenOn || !prefs.batterySaver) },
             since = { prefs.cloudSince },
             saveSince = { prefs.cloudSince = it },
             onPacket = { h, b, age ->
@@ -218,13 +249,16 @@ class RelayService : Service() {
             },
         )
         cloud.start()
+        ContextCompat.registerReceiver(this, screenReceiver, android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
         io.execute { tcpLoop() }
         io.execute { udpLoop() }
         registerNetwork()
         // Quick local "I'm here" every minute; over the internet only now and then (it has limits).
-        sched.scheduleWithFixedDelay({ sayHello(cloud = false) }, 1, 60, TimeUnit.SECONDS)
-        sched.scheduleWithFixedDelay({ sayHello(cloud = true) }, 3, 30 * 60, TimeUnit.SECONDS)
-        sched.scheduleWithFixedDelay({ internetUp.value = cloud.connected }, 2, 5, TimeUnit.SECONDS)
+        sched.scheduleWithFixedDelay({ if (screenOn) sayHello(cloud = false) }, 1, 60, TimeUnit.SECONDS)
+        sched.scheduleWithFixedDelay({ if (screenOn || !prefs.batterySaver) sayHello(cloud = true) }, 3, 30 * 60, TimeUnit.SECONDS)
+        sched.scheduleWithFixedDelay({ if (screenOn) internetUp.value = cloud.connected }, 2, 5, TimeUnit.SECONDS)
         var lastNames = ""
         scope.launch {
             Peers.state.collect { map ->
@@ -264,7 +298,8 @@ class RelayService : Service() {
         cloud.stop()
         try { server?.close() } catch (_: Exception) {}
         try { udp?.close() } catch (_: Exception) {}
-        try { mcLock?.release() } catch (_: Exception) {}
+        try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+        holdMulticast(false)
         try {
             netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         } catch (_: Exception) {}

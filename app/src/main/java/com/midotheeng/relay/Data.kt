@@ -50,6 +50,11 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("internet", true)
         set(v) = p.edit().putBoolean("internet", v).apply()
 
+    /** Pause the internet link while the screen is off; missed messages arrive when it turns on. */
+    var batterySaver: Boolean
+        get() = p.getBoolean("batterySaver", true)
+        set(v) = p.edit().putBoolean("batterySaver", v).apply()
+
     var startOnBoot: Boolean
         get() = p.getBoolean("boot", true)
         set(v) = p.edit().putBoolean("boot", v).apply()

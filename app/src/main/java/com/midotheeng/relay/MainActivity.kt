@@ -575,6 +575,7 @@ private fun SettingsCard(prefs: Prefs, ctx: Context) {
     var links by remember { mutableStateOf(prefs.openLinks) }
     var mirror by remember { mutableStateOf(prefs.mirrorNotifs) }
     var boot by remember { mutableStateOf(prefs.startOnBoot) }
+    var saver by remember { mutableStateOf(prefs.batterySaver) }
     var name by remember { mutableStateOf(prefs.deviceName) }
     var confirmUnlink by remember { mutableStateOf(false) }
     val listenerOn = remember(tick) {
@@ -603,6 +604,15 @@ private fun SettingsCard(prefs: Prefs, ctx: Context) {
             "Encrypted with a key only your devices have, and passed through the free ntfy.sh relay.",
             style = MaterialTheme.typography.bodySmall
         )
+        if (internet) {
+            SwitchRow("Save battery: pause the internet link while the screen is off", saver) {
+                saver = it; prefs.batterySaver = it; RelayService.hello(ctx)
+            }
+            Text(
+                "Anything sent meanwhile arrives as soon as you turn the screen on. Same Wi-Fi still works instantly.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
         SwitchRow("Open links that arrive here right away", links) { links = it; prefs.openLinks = it }
         SwitchRow("Show this device's notifications on my other devices", mirror) {
             mirror = it
