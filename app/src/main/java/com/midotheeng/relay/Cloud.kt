@@ -92,7 +92,8 @@ class Cloud(
             if (!alive) break
             if (!enabled()) continue
             nap(backoff)
-            backoff = (backoff * 2).coerceAtMost(60_000L)
+            // Short, capped waits so a missed message never sits around for long.
+            backoff = (backoff * 2).coerceAtMost(15_000L)
         }
     }
 

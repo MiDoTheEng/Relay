@@ -255,7 +255,6 @@ class RelayService : Service() {
         io.execute { tcpLoop() }
         io.execute { udpLoop() }
         registerNetwork()
-        registerScreenOn()
         // Quick local "I'm here" every minute; over the internet only now and then (it has limits).
         sched.scheduleWithFixedDelay({ if (screenOn) sayHello(cloud = false) }, 1, 60, TimeUnit.SECONDS)
         sched.scheduleWithFixedDelay({ if (screenOn || !prefs.batterySaver) sayHello(cloud = true) }, 3, 30 * 60, TimeUnit.SECONDS)
@@ -304,7 +303,6 @@ class RelayService : Service() {
         try {
             netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         } catch (_: Exception) {}
-        try { screenRx?.let { unregisterReceiver(it) } } catch (_: Exception) {}
         stopRing()
         scope.cancel()
         sched.shutdownNow(); sender.shutdownNow(); io.shutdownNow()
@@ -635,26 +633,6 @@ class RelayService : Service() {
                 }
             }
         } catch (_: Exception) {
-        }
-    }
-
-    private var screenRx: android.content.BroadcastReceiver? = null
-
-    /** When the screen turns on, make sure both links are alive straight away (no polling, no battery cost). */
-    private fun registerScreenOn() {
-        val rx = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) {
-                cloud.wake()
-                sayHello(cloud = false)
-            }
-        }
-        try {
-            ContextCompat.registerReceiver(
-                this, rx, android.content.IntentFilter(Intent.ACTION_SCREEN_ON), ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-            screenRx = rx
-        } catch (e: Exception) {
-            Log.w(TAG, "screen receiver", e)
         }
     }
 
