@@ -255,6 +255,7 @@ class RelayService : Service() {
         io.execute { tcpLoop() }
         io.execute { udpLoop() }
         registerNetwork()
+        registerScreenOn()
         // Quick local "I'm here" every minute; over the internet only now and then (it has limits).
         sched.scheduleWithFixedDelay({ if (screenOn) sayHello(cloud = false) }, 1, 60, TimeUnit.SECONDS)
         sched.scheduleWithFixedDelay({ if (screenOn || !prefs.batterySaver) sayHello(cloud = true) }, 3, 30 * 60, TimeUnit.SECONDS)
@@ -303,6 +304,7 @@ class RelayService : Service() {
         try {
             netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         } catch (_: Exception) {}
+        try { screenRx?.let { unregisterReceiver(it) } } catch (_: Exception) {}
         stopRing()
         scope.cancel()
         sched.shutdownNow(); sender.shutdownNow(); io.shutdownNow()
@@ -457,7 +459,9 @@ class RelayService : Service() {
                 "text" -> {
                     val text = file.readText()
                     file.delete()
-                    onText(text, from, fresh = ageSec < 180)
+                    val took = h.optLong("sent", 0).let { if (it > 0) (System.currentTimeMillis() - it).coerceAtLeast(0) else -1 }
+                    val route = if (lanHost != null) "Wi-Fi" else "internet"
+                    onText(text, from, fresh = ageSec < 180, how = if (took >= 0) "via $route in %.1fs".format(took / 1000.0) else "via $route")
                 }
                 "file" -> onFile(file, h.optString("name", "file"), h.optString("mime", "application/octet-stream"), from, ageSec < 180)
                 "notif" -> {
@@ -478,14 +482,14 @@ class RelayService : Service() {
         }
     }
 
-    private fun onText(text: String, from: String, fresh: Boolean) {
+    private fun onText(text: String, from: String, fresh: Boolean, how: String = "") {
         val item = Item(History.newId(), outgoing = false, kind = "text", text = text.take(100_000), peer = from)
         History.add(item)
         if (!fresh) { AutoLog.add("Received late from $from (kept in history only)"); return }
         val preview = text.take(25).replace('\n', ' ')
         if (prefs.autoCopy) main.post {
             val ok = Util.copyText(this, text)
-            AutoLog.add("Received from $from: “$preview” → " + if (ok) "on clipboard ✓" else "Android refused the clipboard ✗")
+            AutoLog.add("Received from $from $how: “$preview” → " + if (ok) "on clipboard ✓" else "Android refused the clipboard ✗")
         } else AutoLog.add("Received from $from: “$preview” (copy to clipboard is off)")
         if (prefs.openLinks && Util.looksLikeUrl(text)) {
             main.post {
@@ -634,6 +638,26 @@ class RelayService : Service() {
         }
     }
 
+    private var screenRx: android.content.BroadcastReceiver? = null
+
+    /** When the screen turns on, make sure both links are alive straight away (no polling, no battery cost). */
+    private fun registerScreenOn() {
+        val rx = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                cloud.wake()
+                sayHello(cloud = false)
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this, rx, android.content.IntentFilter(Intent.ACTION_SCREEN_ON), ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenRx = rx
+        } catch (e: Exception) {
+            Log.w(TAG, "screen receiver", e)
+        }
+    }
+
     private fun registerNetwork() {
         try {
             val cm = getSystemService(ConnectivityManager::class.java)
@@ -657,6 +681,7 @@ class RelayService : Service() {
         val (bat, chg) = Util.battery(this)
         return JSONObject().put("type", type).put("from", prefs.deviceName).put("id", prefs.deviceId)
             .put("bat", bat).put("chg", chg).put("msg", UUID.randomUUID().toString())
+            .put("sent", System.currentTimeMillis())
     }
 
     @Volatile private var lastError: String? = null

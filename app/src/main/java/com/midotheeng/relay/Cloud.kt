@@ -31,6 +31,7 @@ class Cloud(
     class TooBig : IOException("Too big to send over the internet (max 14 MB). Connect both devices to the same Wi-Fi.")
 
     @Volatile private var alive = false
+    @Volatile private var skipWait = false
     @Volatile private var conn: HttpURLConnection? = null
     @Volatile var connected = false
         private set
@@ -65,11 +66,13 @@ class Cloud(
                 val s = since().ifEmpty { "10m" }
                 val c = URL("$BASE/$topic/json?since=$s").openConnection() as HttpURLConnection
                 c.connectTimeout = 15_000
-                c.readTimeout = 120_000 // the server sends a keepalive about every 45 s
+                // The server sends a keepalive about every 45 s; if nothing comes for 70 s the link is dead.
+                c.readTimeout = 70_000
                 c.setRequestProperty("User-Agent", "Relay-Android")
                 conn = c
                 if (c.responseCode != 200) throw IOException("HTTP ${c.responseCode}")
                 connected = true
+                AutoLog.add("Internet link connected")
                 backoff = 3_000L
                 c.inputStream.bufferedReader().use { r ->
                     while (alive) {
@@ -80,6 +83,7 @@ class Cloud(
                 }
             } catch (e: Exception) {
                 if (alive) Log.d(TAG, "stream: ${e.message}")
+                if (alive && connected) AutoLog.add("Internet link dropped, reconnecting")
             } finally {
                 connected = false
                 try { conn?.disconnect() } catch (_: Exception) {}
