@@ -18,6 +18,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Floating phone window over other apps (optional, asked when you tap Float). -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Dim this device while its screen is shown elsewhere (optional, "Modify system settings"). -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".RelayApp"

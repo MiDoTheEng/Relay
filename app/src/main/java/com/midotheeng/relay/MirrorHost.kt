@@ -21,6 +21,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
@@ -82,6 +84,21 @@ class MirrorService : Service() {
         @Volatile var active = false
             private set
 
+        /** Puts the screen brightness back if a previous session didn't get the chance to. */
+        fun restoreBrightness(ctx: Context) {
+            val p = Prefs(ctx)
+            if (p.savedBrightness < 0) return
+            try {
+                if (Settings.System.canWrite(ctx)) {
+                    val cr = ctx.contentResolver
+                    if (p.savedBrightnessMode >= 0) Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, p.savedBrightnessMode)
+                    Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, p.savedBrightness)
+                }
+            } catch (_: Exception) {}
+            p.savedBrightness = -1
+            p.savedBrightnessMode = -1
+        }
+
         /** Asks the user on this device whether another device may see the screen. */
         fun ask(ctx: Context, from: String) {
             if (active) return
@@ -111,6 +128,49 @@ class MirrorService : Service() {
     @Volatile private var running = false
     private var w = 0
     private var h = 0
+    private var wake: PowerManager.WakeLock? = null
+
+    /**
+     * Android can't show or control a screen that is fully off, so while shared the phone stays awake
+     * but at its lowest brightness (nearly black on OLED, very little power). Restored when sharing stops.
+     */
+    private fun dimPhone(ch: Mirror.Channel) {
+        try {
+            @Suppress("DEPRECATION")
+            wake = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE, "relay:mirror")
+                .apply { setReferenceCounted(false); acquire(4 * 60 * 60 * 1000L) }
+        } catch (e: Exception) {
+            Log.w(TAG, "wakelock", e)
+        }
+        val p = Prefs(this)
+        if (!p.dimWhileShared) return
+        if (!Settings.System.canWrite(this)) {
+            try {
+                ch.send(Mirror.T_INFO, JSONObject().put(
+                    "msg", "Tip: on the phone, open Relay → Settings → “Allow changing brightness” so it can go dark while shown here."
+                ).toString().toByteArray())
+            } catch (_: Exception) {}
+            return
+        }
+        try {
+            val cr = contentResolver
+            if (p.savedBrightness < 0) {
+                p.savedBrightnessMode = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, -1)
+                p.savedBrightness = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, -1)
+            }
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, 1)
+        } catch (e: Exception) {
+            Log.w(TAG, "dim", e)
+        }
+    }
+
+    private fun undim() {
+        try { wake?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        wake = null
+        restoreBrightness(this)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -252,6 +312,7 @@ class MirrorService : Service() {
                 "relay-mirror", ww, hh, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null
             )
             pump(c, ch)
+            dimPhone(ch)
         } catch (e: Exception) {
             Log.w(TAG, "capture", e)
             try {
@@ -324,6 +385,7 @@ class MirrorService : Service() {
         }
         running = false
         active = false
+        undim()
         try { chan?.close() } catch (_: Exception) {}
         chan = null
         try { server?.close() } catch (_: Exception) {}

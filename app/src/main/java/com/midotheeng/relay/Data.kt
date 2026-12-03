@@ -63,6 +63,20 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("mirror", false)
         set(v) = p.edit().putBoolean("mirror", v).apply()
 
+    /** While this device's screen is shown on another one: keep it awake at the lowest brightness. */
+    var dimWhileShared: Boolean
+        get() = p.getBoolean("dimShared", true)
+        set(v) = p.edit().putBoolean("dimShared", v).apply()
+
+    /** Brightness to put back after sharing (kept on disk in case Relay is closed mid-session). */
+    var savedBrightness: Int
+        get() = p.getInt("savedBright", -1)
+        set(v) = p.edit().putInt("savedBright", v).commit().let {}
+
+    var savedBrightnessMode: Int
+        get() = p.getInt("savedBrightMode", -1)
+        set(v) = p.edit().putInt("savedBrightMode", v).commit().let {}
+
     var openLinks: Boolean
         get() = p.getBoolean("openLinks", false)
         set(v) = p.edit().putBoolean("openLinks", v).apply()

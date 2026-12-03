@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -436,8 +437,25 @@ class MirrorActivity : ComponentActivity() {
                 if (!live && (st.startsWith("Disconnected") || st.startsWith("Couldn't"))) {
                     TextButton(onClick = { s.start() }) { Text("Try again", color = Color(0xFF8AB4F8)) }
                 }
-                TextButton(onClick = { goFloating() }) { Text("Float", color = Color(0xFF8AB4F8)) }
-                TextButton(onClick = { s.close(); finish() }) { Text("Close", color = Color.White) }
+                androidx.compose.material3.FilledTonalButton(
+                    onClick = { goFloating() },
+                    colors = androidx.compose.material3.ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Color(0xFF2B3A55), contentColor = Color(0xFFD6E4FF)
+                    ),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    androidx.compose.material3.Icon(
+                        androidx.compose.ui.res.painterResource(R.drawable.ic_m_float), contentDescription = null,
+                        modifier = Modifier.padding(end = 6.dp).size(18.dp)
+                    )
+                    Text("Float")
+                }
+                androidx.compose.material3.IconButton(onClick = { s.close(); finish() }) {
+                    androidx.compose.material3.Icon(
+                        androidx.compose.ui.res.painterResource(R.drawable.ic_m_close), contentDescription = "Close",
+                        tint = Color.White
+                    )
+                }
             }
             Box(Modifier.weight(1f).fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                 Box(
@@ -469,19 +487,29 @@ class MirrorActivity : ComponentActivity() {
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
             }
-            Row(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                NavButton("◁") { s.key("back") }
-                NavButton("○") { s.key("home") }
-                NavButton("▢") { s.key("recents") }
-                NavButton("⌨") { typing = true }
-                NavButton("🔔") { s.key("notifications") }
+            Row(
+                Modifier.padding(vertical = 8.dp)
+                    .clip(RoundedCornerShape(28.dp)).background(Color(0xFF1F1F23))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                NavIcon(R.drawable.ic_m_back, "Back") { s.key("back") }
+                NavIcon(R.drawable.ic_m_home, "Home") { s.key("home") }
+                NavIcon(R.drawable.ic_m_recents, "Recent apps") { s.key("recents") }
+                NavIcon(R.drawable.ic_m_keyboard, "Type") { typing = true }
+                NavIcon(R.drawable.ic_m_bell, "Notifications") { s.key("notifications") }
             }
         }
     }
 
     @Composable
-    private fun NavButton(label: String, onClick: () -> Unit) {
-        TextButton(onClick = onClick) { Text(label, color = Color.White, fontSize = 22.sp) }
+    private fun NavIcon(icon: Int, label: String, onClick: () -> Unit) {
+        androidx.compose.material3.IconButton(onClick = onClick) {
+            androidx.compose.material3.Icon(
+                androidx.compose.ui.res.painterResource(icon), contentDescription = label,
+                tint = Color.White, modifier = Modifier.size(24.dp)
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -493,7 +521,7 @@ class MirrorActivity : ComponentActivity() {
 
 /**
  * Floating window that stays on top of other apps: drag it by its top bar, resize it from the
- * corner, tap ⤢ for the full window or ✕ to stop.
+ * corner, shrink it to a bubble, tap ⤢ for the full window or ✕ to stop.
  */
 class MirrorFloatService : Service() {
     companion object {
@@ -506,13 +534,14 @@ class MirrorFloatService : Service() {
         }
     }
 
-    private var root: View? = null
+    private var root: FrameLayout? = null
+    private var panel: View? = null
+    private var bubble: View? = null
     private var lp: WindowManager.LayoutParams? = null
-    private var surfaceView: SurfaceView? = null
+    private var frame: FrameLayout? = null
     private var statusView: TextView? = null
     private var widthPx = 0
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var openingFull = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -525,61 +554,99 @@ class MirrorFloatService : Service() {
         return START_NOT_STICKY
     }
 
-    @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
-    private fun build(s: MirrorSession) {
-        val wm = getSystemService(WindowManager::class.java)
-        widthPx = dp(260f)
-
-        fun label(t: String, size: Float = 18f, onClick: () -> Unit) = TextView(this).apply {
-            text = t
-            setTextColor(0xFFFFFFFF.toInt())
-            textSize = size
-            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+    /** A round icon button with a soft press effect. */
+    private fun iconButton(icon: Int, sizeDp: Float = 34f, tint: Int = 0xFFFFFFFF.toInt(), bg: Int = 0x22FFFFFF, onClick: () -> Unit) =
+        android.widget.ImageView(this).apply {
+            setImageResource(icon)
+            setColorFilter(tint)
+            val pad = dp(sizeDp * 0.24f)
+            setPadding(pad, pad, pad, pad)
+            background = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x44FFFFFF),
+                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(bg) },
+                null
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply { marginStart = dp(4f); marginEnd = dp(4f) }
             setOnClickListener { onClick() }
         }
 
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply { setColor(0xF01C1C1E.toInt()); cornerRadius = dp(16f).toFloat() }
-            setPadding(dp(6f), dp(4f), dp(6f), dp(6f))
-        }
-
-        // Top bar: drag here to move.
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val title = TextView(this).apply {
-            text = s.peerName
-            setTextColor(0xFFFFFFFF.toInt())
-            textSize = 14f
-            setPadding(dp(8f), 0, 0, 0)
-        }
-        top.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(label("⤢") {
-            openingFull = true
-            MirrorActivity.open(this, s.peerId)
-            stopSelf()
-        })
-        top.addView(label("✕") { s.close(); stopSelf() })
-        top.setOnTouchListener(object : View.OnTouchListener {
-            var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
-            override fun onTouch(v: View, e: MotionEvent): Boolean {
+    /** Lets a view drag the whole floating window around. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun draggable(v: View, onTap: (() -> Unit)? = null) {
+        v.setOnTouchListener(object : View.OnTouchListener {
+            var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+            override fun onTouch(view: View, e: MotionEvent): Boolean {
                 val p = lp ?: return false
+                val r = root ?: return false
                 when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y }
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y; moved = false }
                     MotionEvent.ACTION_MOVE -> {
+                        if (hypot(e.rawX - sx, e.rawY - sy) > dp(6f)) moved = true
                         p.x = ox + (e.rawX - sx).toInt(); p.y = oy + (e.rawY - sy).toInt()
-                        try { wm.updateViewLayout(box, p) } catch (_: Exception) {}
+                        try { getSystemService(WindowManager::class.java).updateViewLayout(r, p) } catch (_: Exception) {}
                     }
+                    MotionEvent.ACTION_UP -> if (!moved) onTap?.invoke()
                 }
                 return true
             }
         })
-        box.addView(top)
+    }
 
-        // The picture.
-        val frame = FrameLayout(this)
+    @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
+    private fun build(s: MirrorSession) {
+        val wm = getSystemService(WindowManager::class.java)
+        widthPx = dp(270f)
+
+        // Outer frame leaves room for the shadow.
+        val outer = FrameLayout(this).apply { setPadding(dp(10f), dp(10f), dp(10f), dp(14f)) }
+
+        // ----- the panel -----
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xF2202124.toInt()); cornerRadius = dp(22f).toFloat()
+                setStroke(dp(1f), 0x33FFFFFF)
+            }
+            elevation = dp(10f).toFloat()
+            setPadding(dp(8f), dp(6f), dp(8f), dp(8f))
+        }
+
+        // Grip + title + buttons. Drag anywhere on this bar to move the window.
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6f), dp(2f), 0, dp(6f))
+        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(View(this).apply {
+            background = GradientDrawable().apply { setColor(0x55FFFFFF); cornerRadius = dp(2f).toFloat() }
+        }, LinearLayout.LayoutParams(dp(28f), dp(4f)).apply { bottomMargin = dp(5f) })
+        titleCol.addView(TextView(this).apply {
+            text = s.peerName
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 14f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        })
+        top.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(iconButton(R.drawable.ic_m_minimize, 30f) { setMinimized(true) })
+        top.addView(iconButton(R.drawable.ic_m_full, 30f) {
+            MirrorActivity.open(this, s.peerId)
+            stopSelf()
+        })
+        top.addView(iconButton(R.drawable.ic_m_close, 30f, bg = 0x55E5484D) { s.close(); stopSelf() })
+        draggable(top)
+        card.addView(top)
+
+        // The phone picture, with rounded corners.
+        val pic = FrameLayout(this).apply {
+            background = GradientDrawable().apply { setColor(0xFF000000.toInt()); cornerRadius = dp(16f).toFloat() }
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(v: View, o: android.graphics.Outline) {
+                    o.setRoundRect(0, 0, v.width, v.height, dp(16f).toFloat())
+                }
+            }
+            clipToOutline = true
+        }
         val sv = SurfaceView(this).apply {
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(h: SurfaceHolder) = s.attach(h.surface)
@@ -587,43 +654,69 @@ class MirrorFloatService : Service() {
                 override fun surfaceDestroyed(h: SurfaceHolder) = s.detach(h.surface)
             })
             setOnTouchListener(TouchMapper { s.control(it) })
+            if (Build.VERSION.SDK_INT >= 31) {
+                outlineProvider = pic.outlineProvider
+                clipToOutline = true
+            }
         }
-        frame.addView(sv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        pic.addView(sv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val status = TextView(this).apply {
-            setTextColor(0xFFFFFFFF.toInt()); textSize = 13f; gravity = Gravity.CENTER
-            setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
+            setTextColor(0xDDFFFFFF.toInt()); textSize = 13f; gravity = Gravity.CENTER
+            setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
         }
-        frame.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        box.addView(frame, LinearLayout.LayoutParams(widthPx, (widthPx / s.aspect.value).toInt()))
-        surfaceView = sv
+        pic.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        card.addView(pic, LinearLayout.LayoutParams(widthPx, (widthPx / s.aspect.value).toInt()))
+        frame = pic
         statusView = status
 
-        // Bottom bar: navigation + resize handle.
+        // Navigation bar + resize grip.
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8f), 0, 0)
         }
-        bottom.addView(label("◁") { s.key("back") })
-        bottom.addView(label("○") { s.key("home") })
-        bottom.addView(label("▢") { s.key("recents") })
+        bottom.addView(View(this), LinearLayout.LayoutParams(dp(30f), 1))
         bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        val handle = label("⇲") {}
-        handle.setOnTouchListener(object : View.OnTouchListener {
+        bottom.addView(iconButton(R.drawable.ic_m_back, 38f) { s.key("back") })
+        bottom.addView(iconButton(R.drawable.ic_m_home, 38f) { s.key("home") })
+        bottom.addView(iconButton(R.drawable.ic_m_recents, 38f) { s.key("recents") })
+        bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val grip = iconButton(R.drawable.ic_m_resize, 30f, tint = 0x99FFFFFF.toInt(), bg = 0x00000000) {}
+        grip.setOnTouchListener(object : View.OnTouchListener {
             var sx = 0f; var sw = 0
             override fun onTouch(v: View, e: MotionEvent): Boolean {
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> { sx = e.rawX; sw = widthPx }
                     MotionEvent.ACTION_MOVE -> {
                         val maxW = (resources.displayMetrics.widthPixels * 0.9f).toInt()
-                        widthPx = (sw + (e.rawX - sx).toInt()).coerceIn(dp(160f), maxW)
+                        widthPx = (sw + (e.rawX - sx).toInt()).coerceIn(dp(170f), maxW)
                         resize(s.aspect.value)
                     }
                 }
                 return true
             }
         })
-        bottom.addView(handle)
-        box.addView(bottom)
+        bottom.addView(grip)
+        card.addView(bottom)
+        outer.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // ----- the bubble (minimized) -----
+        val bub = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                colors = intArrayOf(0xFF3B82F6.toInt(), 0xFF6366F1.toInt())
+                gradientType = GradientDrawable.LINEAR_GRADIENT
+                orientation = GradientDrawable.Orientation.TL_BR
+            }
+            elevation = dp(10f).toFloat()
+            visibility = View.GONE
+        }
+        bub.addView(android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_m_phone)
+            setColorFilter(0xFFFFFFFF.toInt())
+        }, FrameLayout.LayoutParams(dp(26f), dp(26f), Gravity.CENTER))
+        draggable(bub) { setMinimized(false) }
+        outer.addView(bub, FrameLayout.LayoutParams(dp(58f), dp(58f)))
 
         val params = WindowManager.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -632,8 +725,10 @@ class MirrorFloatService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(24f); y = dp(80f) }
-        wm.addView(box, params)
-        root = box
+        wm.addView(outer, params)
+        root = outer
+        panel = card
+        bubble = bub
         lp = params
 
         scope.launch { s.aspect.collect { resize(it) } }
@@ -644,14 +739,22 @@ class MirrorFloatService : Service() {
         scope.launch { s.ended.collect { if (it) stopSelf() } }
     }
 
+    /** Shrinks the window to a small bubble (or opens it again). */
+    private fun setMinimized(min: Boolean) {
+        panel?.visibility = if (min) View.GONE else View.VISIBLE
+        bubble?.visibility = if (min) View.VISIBLE else View.GONE
+        val r = root ?: return
+        val p = lp ?: return
+        try { getSystemService(WindowManager::class.java).updateViewLayout(r, p) } catch (_: Exception) {}
+    }
+
     private fun resize(aspect: Float) {
-        val sv = surfaceView ?: return
-        val frame = sv.parent as? View ?: return
-        frame.layoutParams = frame.layoutParams.apply {
+        val f = frame ?: return
+        f.layoutParams = f.layoutParams.apply {
             width = widthPx
             height = (widthPx / aspect).toInt()
         }
-        frame.requestLayout()
+        f.requestLayout()
         val r = root ?: return
         val p = lp ?: return
         try { getSystemService(WindowManager::class.java).updateViewLayout(r, p) } catch (_: Exception) {}

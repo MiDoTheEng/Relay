@@ -576,6 +576,8 @@ private fun SettingsCard(prefs: Prefs, ctx: Context) {
     var links by remember { mutableStateOf(prefs.openLinks) }
     var mirror by remember { mutableStateOf(prefs.mirrorNotifs) }
     var boot by remember { mutableStateOf(prefs.startOnBoot) }
+    var dimShared by remember { mutableStateOf(prefs.dimWhileShared) }
+    val canWriteSettings = remember(tick) { Settings.System.canWrite(ctx) }
     var saver by remember { mutableStateOf(prefs.batterySaver) }
     var name by remember { mutableStateOf(prefs.deviceName) }
     var confirmUnlink by remember { mutableStateOf(false) }
@@ -626,6 +628,14 @@ private fun SettingsCard(prefs: Prefs, ctx: Context) {
             }
         }
         SwitchRow("Start when the device turns on", boot) { boot = it; prefs.startOnBoot = it }
+        SwitchRow("Go dark while this screen is shown on another device", dimShared) { dimShared = it; prefs.dimWhileShared = it }
+        if (dimShared && !canWriteSettings) {
+            TextButton(onClick = {
+                try {
+                    ctx.startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${ctx.packageName}")))
+                } catch (_: Exception) {}
+            }) { Text("Allow changing brightness") }
+        }
         HorizontalDivider()
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(

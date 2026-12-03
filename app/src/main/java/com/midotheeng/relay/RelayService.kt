@@ -237,6 +237,7 @@ class RelayService : Service() {
         super.onCreate()
         prefs = Prefs(this)
         instance = this
+        if (!MirrorService.active) MirrorService.restoreBrightness(this)
         startFg()
         running.value = true
         screenOn = (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive
