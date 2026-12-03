@@ -1,18 +1,32 @@
 package com.midotheeng.relay
 
 import android.annotation.SuppressLint
+import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
+import android.provider.Settings
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -34,6 +48,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +61,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -135,79 +156,82 @@ private class Decoder(surface: Surface, w: Int, h: Int, csd: ByteArray) {
     }
 }
 
-/** A window on this device showing another of your devices' screen, which you can touch to control. */
-class MirrorActivity : ComponentActivity() {
+/**
+ * One live screen-sharing connection to another device. It outlives windows, so the picture
+ * can move between the full window and the floating window without reconnecting.
+ */
+class MirrorSession private constructor(private val app: Context, val peerId: String, val peerName: String) {
     companion object {
-        fun open(ctx: Context, peerId: String) {
-            ctx.startActivity(
-                Intent(ctx, MirrorActivity::class.java).putExtra("peer", peerId).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
+        @Volatile var current: MirrorSession? = null
+            private set
+
+        /** Returns the running session for this device, or starts a new one. */
+        fun open(ctx: Context, peerId: String): MirrorSession? {
+            val peer = Peers.state.value[peerId] ?: return null
+            current?.let { if (it.peerId == peerId && !it.closed) return it; it.close() }
+            return MirrorSession(ctx.applicationContext, peerId, peer.name).also { current = it; it.start() }
         }
     }
 
-    private val status = mutableStateOf("")
-    private val info = mutableStateOf<String?>(null)
-    private val aspect = mutableStateOf(9f / 19.5f)
-    private val showing = mutableStateOf(false)
+    val status = MutableStateFlow("")
+    val info = MutableStateFlow<String?>(null)
+    val aspect = MutableStateFlow(9f / 19.5f)
+    val showing = MutableStateFlow(false)
+    /** True once the user closed it. */
+    val ended = MutableStateFlow(false)
 
+    @Volatile var closed = false
+        private set
     @Volatile private var chan: Mirror.Channel? = null
     @Volatile private var surface: Surface? = null
     @Volatile private var decoder: Decoder? = null
     @Volatile private var csd: ByteArray? = null
     @Volatile private var vw = 0
     @Volatile private var vh = 0
-    @Volatile private var closed = false
+    @Volatile private var generation = 0
     private val sendExec = Executors.newSingleThreadExecutor()
-    private var peerId = ""
-    private var peerName = "phone"
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        peerId = intent.getStringExtra("peer") ?: run { finish(); return }
-        val peer = Peers.state.value[peerId] ?: run { finish(); return }
-        peerName = peer.name
-        start()
-        setContent { RelayTheme { Screen() } }
-    }
-
-    private fun start() {
+    fun start() {
         showing.value = false
         info.value = null
         status.value = "On your $peerName: tap “Start” to share its screen."
-        RelayService.requestMirror(this, peerId)
-        thread(name = "mirror-connect") { connectLoop() }
+        val gen = ++generation
+        try { chan?.close() } catch (_: Exception) {}
+        chan = null
+        RelayService.requestMirror(app, peerId)
+        thread(name = "mirror-connect") { connectLoop(gen) }
     }
 
-    private fun keys(): Keys = RelayService.instance?.keys() ?: Keys(Prefs(this).spaceKey)
+    private fun keys(): Keys = RelayService.instance?.keys() ?: Keys(Prefs(app).spaceKey)
 
-    private fun connectLoop() {
+    private fun connectLoop(gen: Int) {
         val deadline = System.currentTimeMillis() + 75_000
-        while (!closed && System.currentTimeMillis() < deadline) {
+        while (!closed && gen == generation && System.currentTimeMillis() < deadline) {
             val hosts = Peers.state.value[peerId]?.hosts ?: emptyList()
             for (h in hosts) {
                 try {
                     val c = Mirror.connect(h, keys(), 1500)
+                    if (closed || gen != generation) { c.close(); return }
                     chan = c
-                    runOnUiThread { status.value = "Connecting…" }
-                    readLoop(c)
+                    status.value = "Connecting…"
+                    readLoop(c, gen)
                     return
                 } catch (e: WrongSpace) {
-                    runOnUiThread { status.value = "$peerName is linked to other devices." }
+                    status.value = "$peerName is linked to other devices."
                     return
                 } catch (_: Exception) {
                 }
             }
             Thread.sleep(1000)
         }
-        if (!closed) runOnUiThread {
+        if (!closed && gen == generation) {
             status.value = "Couldn't connect. Both devices need to be on the same Wi-Fi, and “Start” must be tapped on the $peerName."
         }
     }
 
-    private fun readLoop(c: Mirror.Channel) {
+    private fun readLoop(c: Mirror.Channel, gen: Int) {
         try {
-            while (!closed) {
+            while (!closed && gen == generation) {
                 val type = c.input.readUnsignedByte()
                 val len = c.input.readInt()
                 if (len < 0 || len > 20_000_000) break
@@ -217,28 +241,23 @@ class MirrorActivity : ComponentActivity() {
                     Mirror.T_CONFIG -> {
                         val j = JSONObject(String(data))
                         vw = j.getInt("w"); vh = j.getInt("h")
-                        runOnUiThread { aspect.value = vw.toFloat() / vh }
+                        aspect.value = vw.toFloat() / vh
                     }
                     Mirror.T_CODEC -> { csd = data; rebuildDecoder() }
-                    Mirror.T_FRAME -> {
-                        if (len > 9) {
-                            val pts = ByteBuffer.wrap(data, 1, 8).long
-                            decoder?.feed(data, 9, len - 9, pts)
-                            if (!showing.value) runOnUiThread { showing.value = true }
-                        }
+                    Mirror.T_FRAME -> if (len > 9) {
+                        val pts = ByteBuffer.wrap(data, 1, 8).long
+                        decoder?.feed(data, 9, len - 9, pts)
+                        if (!showing.value) showing.value = true
                     }
-                    Mirror.T_INFO -> {
-                        val msg = try { JSONObject(String(data)).optString("msg") } catch (_: Exception) { "" }
-                        runOnUiThread { info.value = msg }
-                    }
+                    Mirror.T_INFO -> info.value = try { JSONObject(String(data)).optString("msg") } catch (_: Exception) { null }
                 }
             }
         } catch (e: Exception) {
             Log.d("RelayMirror", "stream ended: ${e.message}")
         }
-        if (!closed) runOnUiThread {
+        if (!closed && gen == generation) {
             showing.value = false
-            status.value = "Disconnected."
+            status.value = "Disconnected." + (info.value?.let { "\n$it" } ?: "")
         }
     }
 
@@ -250,105 +269,158 @@ class MirrorActivity : ComponentActivity() {
         val c = csd ?: return
         if (vw == 0 || vh == 0) return
         decoder = try { Decoder(s, vw, vh, c) } catch (e: Exception) { Log.w("RelayMirror", "decoder", e); null }
+        // Ask for a full picture right away so the new window isn't blank for a moment.
+        control(JSONObject().put("t", "sync"))
     }
 
-    private fun control(j: JSONObject) {
+    @Synchronized
+    fun attach(s: Surface) {
+        surface = s
+        rebuildDecoder()
+    }
+
+    @Synchronized
+    fun detach(s: Surface) {
+        if (surface !== s) return
+        decoder?.release()
+        decoder = null
+        surface = null
+    }
+
+    fun control(j: JSONObject) {
         sendExec.execute {
             try { chan?.send(Mirror.T_CONTROL, j.toString().toByteArray()) } catch (_: Exception) {}
         }
     }
 
-    private val surfaceCallback = object : SurfaceHolder.Callback {
-        override fun surfaceCreated(holder: SurfaceHolder) {
-            surface = holder.surface
-            rebuildDecoder()
-        }
+    fun key(k: String) = control(JSONObject().put("t", "key").put("k", k))
 
-        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-
-        override fun surfaceDestroyed(holder: SurfaceHolder) {
-            synchronized(this@MirrorActivity) {
-                decoder?.release()
-                decoder = null
-                surface = null
-            }
+    fun close() {
+        if (closed) return
+        closed = true
+        ended.value = true
+        val c = chan
+        chan = null
+        thread {
+            try { c?.send(Mirror.T_BYE, ByteArray(0)) } catch (_: Exception) {}
+            c?.close()
         }
+        synchronized(this) { decoder?.release(); decoder = null }
+        sendExec.shutdown()
+        if (current === this) current = null
     }
+}
 
-    /** Turns finger movements on the picture into taps, long presses and swipes on the other device. */
+/** Turns finger movements on the picture into taps, long presses and swipes on the other device. */
+class TouchMapper(private val send: (JSONObject) -> Unit) : View.OnTouchListener {
+    private val pts = ArrayList<FloatArray>()
+    private var downAt = 0L
+
     @SuppressLint("ClickableViewAccessibility")
-    private val touch = object : View.OnTouchListener {
-        private val pts = ArrayList<FloatArray>()
-        private var downAt = 0L
-
-        override fun onTouch(v: View, ev: MotionEvent): Boolean {
-            if (v.width == 0 || v.height == 0) return true
-            val x = (ev.x / v.width).coerceIn(0f, 1f)
-            val y = (ev.y / v.height).coerceIn(0f, 1f)
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    pts.clear(); pts.add(floatArrayOf(x, y)); downAt = ev.eventTime
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val l = pts.lastOrNull() ?: return true
-                    if (hypot(x - l[0], y - l[1]) > 0.004f) pts.add(floatArrayOf(x, y))
-                }
-                MotionEvent.ACTION_UP -> {
-                    pts.add(floatArrayOf(x, y))
-                    val dur = ev.eventTime - downAt
-                    val f = pts.first()
-                    val moved = pts.any { hypot(it[0] - f[0], it[1] - f[1]) > 0.02f }
-                    val j = when {
-                        !moved && dur < 450 -> JSONObject().put("t", "tap").put("x", f[0].toDouble()).put("y", f[1].toDouble())
-                        !moved -> JSONObject().put("t", "long").put("x", f[0].toDouble()).put("y", f[1].toDouble()).put("d", dur)
-                        else -> {
-                            val step = max(1, pts.size / 30)
-                            val arr = JSONArray()
-                            pts.forEachIndexed { i, p ->
-                                if (i % step == 0 || i == pts.lastIndex) arr.put(JSONArray().put(p[0].toDouble()).put(p[1].toDouble()))
-                            }
-                            JSONObject().put("t", "swipe").put("p", arr).put("d", dur)
-                        }
-                    }
-                    control(j)
-                }
+    override fun onTouch(v: View, ev: MotionEvent): Boolean {
+        if (v.width == 0 || v.height == 0) return true
+        val x = (ev.x / v.width).coerceIn(0f, 1f)
+        val y = (ev.y / v.height).coerceIn(0f, 1f)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pts.clear(); pts.add(floatArrayOf(x, y)); downAt = ev.eventTime
             }
-            return true
+            MotionEvent.ACTION_MOVE -> {
+                val l = pts.lastOrNull() ?: return true
+                if (hypot(x - l[0], y - l[1]) > 0.004f) pts.add(floatArrayOf(x, y))
+            }
+            MotionEvent.ACTION_UP -> {
+                pts.add(floatArrayOf(x, y))
+                val dur = ev.eventTime - downAt
+                val f = pts.first()
+                val moved = pts.any { hypot(it[0] - f[0], it[1] - f[1]) > 0.02f }
+                val j = when {
+                    !moved && dur < 450 -> JSONObject().put("t", "tap").put("x", f[0].toDouble()).put("y", f[1].toDouble())
+                    !moved -> JSONObject().put("t", "long").put("x", f[0].toDouble()).put("y", f[1].toDouble()).put("d", dur)
+                    else -> {
+                        val step = max(1, pts.size / 30)
+                        val arr = JSONArray()
+                        pts.forEachIndexed { i, p ->
+                            if (i % step == 0 || i == pts.lastIndex) arr.put(JSONArray().put(p[0].toDouble()).put(p[1].toDouble()))
+                        }
+                        JSONObject().put("t", "swipe").put("p", arr).put("d", dur)
+                    }
+                }
+                send(j)
+            }
+        }
+        return true
+    }
+}
+
+/** Full window on this device showing another device's screen. */
+class MirrorActivity : ComponentActivity() {
+    companion object {
+        fun open(ctx: Context, peerId: String) {
+            ctx.startActivity(
+                Intent(ctx, MirrorActivity::class.java).putExtra("peer", peerId).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
         }
     }
 
-    private fun key(k: String) = control(JSONObject().put("t", "key").put("k", k))
+    private var session: MirrorSession? = null
+    private var handedOff = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val peerId = intent.getStringExtra("peer") ?: run { finish(); return }
+        val s = MirrorSession.open(this, peerId) ?: run { finish(); return }
+        session = s
+        MirrorFloatService.hide(this) // one window at a time
+        setContent { RelayTheme { Screen(s) } }
+    }
+
+    private fun goFloating() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Allow Relay to display over other apps, then tap Float again", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (_: Exception) {}
+            return
+        }
+        handedOff = true
+        MirrorFloatService.show(this)
+        finish()
+    }
 
     @Composable
-    private fun Screen() {
+    private fun Screen(s: MirrorSession) {
         var typing by remember { mutableStateOf(false) }
         var text by remember { mutableStateOf("") }
-        val st by status
-        val inf by info
-        val ratio by aspect
-        val live by showing
+        val st by s.status.collectAsState()
+        val inf by s.info.collectAsState()
+        val ratio by s.aspect.collectAsState()
+        val live by s.showing.collectAsState()
+        val ended by s.ended.collectAsState()
+        if (ended && !handedOff) { finish(); return }
 
         if (typing) {
             AlertDialog(
                 onDismissRequest = { typing = false },
-                title = { Text("Type on your $peerName") },
+                title = { Text("Type on your ${s.peerName}") },
                 text = {
                     OutlinedTextField(
                         value = text, onValueChange = { text = it },
-                        placeholder = { Text("Tap a text box on the $peerName first") },
+                        placeholder = { Text("Tap a text box on the ${s.peerName} first") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 },
                 confirmButton = {
                     Button(onClick = {
-                        control(JSONObject().put("t", "text").put("s", text))
+                        s.control(JSONObject().put("t", "text").put("s", text))
                         text = ""; typing = false
                     }) { Text("Send") }
                 },
                 dismissButton = {
                     TextButton(onClick = {
-                        control(JSONObject().put("t", "text").put("s", text))
-                        control(JSONObject().put("t", "enter"))
+                        s.control(JSONObject().put("t", "text").put("s", text))
+                        s.control(JSONObject().put("t", "enter"))
                         text = ""; typing = false
                     }) { Text("Send + Enter") }
                 }
@@ -360,11 +432,12 @@ class MirrorActivity : ComponentActivity() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(peerName, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                if (!live && st.startsWith("Disconnected") || st.startsWith("Couldn't")) {
-                    TextButton(onClick = { start() }) { Text("Try again", color = Color(0xFF8AB4F8)) }
+                Text(s.peerName, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (!live && (st.startsWith("Disconnected") || st.startsWith("Couldn't"))) {
+                    TextButton(onClick = { s.start() }) { Text("Try again", color = Color(0xFF8AB4F8)) }
                 }
-                TextButton(onClick = { finish() }) { Text("Close", color = Color.White) }
+                TextButton(onClick = { goFloating() }) { Text("Float", color = Color(0xFF8AB4F8)) }
+                TextButton(onClick = { s.close(); finish() }) { Text("Close", color = Color.White) }
             }
             Box(Modifier.weight(1f).fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                 Box(
@@ -375,33 +448,33 @@ class MirrorActivity : ComponentActivity() {
                     AndroidView(
                         factory = { ctx ->
                             SurfaceView(ctx).apply {
-                                holder.addCallback(surfaceCallback)
-                                setOnTouchListener(touch)
+                                holder.addCallback(object : SurfaceHolder.Callback {
+                                    override fun surfaceCreated(h: SurfaceHolder) = s.attach(h.surface)
+                                    override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
+                                    override fun surfaceDestroyed(h: SurfaceHolder) = s.detach(h.surface)
+                                })
+                                setOnTouchListener(TouchMapper { s.control(it) })
                             }
                         },
                         modifier = Modifier.fillMaxSize()
                     )
                     if (!live) {
-                        Text(
-                            st, color = Color.White, textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(24.dp)
-                        )
+                        Text(st, color = Color.White, textAlign = TextAlign.Center, modifier = Modifier.padding(24.dp))
                     }
                 }
             }
-            if (inf != null) {
-                Text(inf ?: "", color = Color(0xFFFFD166), fontSize = 13.sp, textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp))
+            if (inf != null && live) {
+                Text(
+                    inf ?: "", color = Color(0xFFFFD166), fontSize = 13.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
             }
-            Row(
-                Modifier.padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                NavButton("◁") { key("back") }
-                NavButton("○") { key("home") }
-                NavButton("▢") { key("recents") }
+            Row(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NavButton("◁") { s.key("back") }
+                NavButton("○") { s.key("home") }
+                NavButton("▢") { s.key("recents") }
                 NavButton("⌨") { typing = true }
-                NavButton("🔔") { key("notifications") }
+                NavButton("🔔") { s.key("notifications") }
             }
         }
     }
@@ -412,15 +485,182 @@ class MirrorActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        closed = true
-        val c = chan
-        chan = null
-        thread {
-            try { c?.send(Mirror.T_BYE, ByteArray(0)) } catch (_: Exception) {}
-            c?.close()
+        // Leaving the full window closes the session, unless it moved to the floating window.
+        if (!handedOff && !isChangingConfigurations) session?.close()
+        super.onDestroy()
+    }
+}
+
+/**
+ * Floating window that stays on top of other apps: drag it by its top bar, resize it from the
+ * corner, tap ⤢ for the full window or ✕ to stop.
+ */
+class MirrorFloatService : Service() {
+    companion object {
+        fun show(ctx: Context) {
+            ctx.startService(Intent(ctx, MirrorFloatService::class.java))
         }
-        synchronized(this) { decoder?.release(); decoder = null }
-        sendExec.shutdown()
+
+        fun hide(ctx: Context) {
+            ctx.stopService(Intent(ctx, MirrorFloatService::class.java))
+        }
+    }
+
+    private var root: View? = null
+    private var lp: WindowManager.LayoutParams? = null
+    private var surfaceView: SurfaceView? = null
+    private var statusView: TextView? = null
+    private var widthPx = 0
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var openingFull = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val s = MirrorSession.current
+        if (s == null || s.closed || !Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
+        if (root == null) build(s)
+        return START_NOT_STICKY
+    }
+
+    @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
+    private fun build(s: MirrorSession) {
+        val wm = getSystemService(WindowManager::class.java)
+        widthPx = dp(260f)
+
+        fun label(t: String, size: Float = 18f, onClick: () -> Unit) = TextView(this).apply {
+            text = t
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = size
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            setOnClickListener { onClick() }
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply { setColor(0xF01C1C1E.toInt()); cornerRadius = dp(16f).toFloat() }
+            setPadding(dp(6f), dp(4f), dp(6f), dp(6f))
+        }
+
+        // Top bar: drag here to move.
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = s.peerName
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 14f
+            setPadding(dp(8f), 0, 0, 0)
+        }
+        top.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(label("⤢") {
+            openingFull = true
+            MirrorActivity.open(this, s.peerId)
+            stopSelf()
+        })
+        top.addView(label("✕") { s.close(); stopSelf() })
+        top.setOnTouchListener(object : View.OnTouchListener {
+            var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                val p = lp ?: return false
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y }
+                    MotionEvent.ACTION_MOVE -> {
+                        p.x = ox + (e.rawX - sx).toInt(); p.y = oy + (e.rawY - sy).toInt()
+                        try { wm.updateViewLayout(box, p) } catch (_: Exception) {}
+                    }
+                }
+                return true
+            }
+        })
+        box.addView(top)
+
+        // The picture.
+        val frame = FrameLayout(this)
+        val sv = SurfaceView(this).apply {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) = s.attach(h.surface)
+                override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
+                override fun surfaceDestroyed(h: SurfaceHolder) = s.detach(h.surface)
+            })
+            setOnTouchListener(TouchMapper { s.control(it) })
+        }
+        frame.addView(sv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val status = TextView(this).apply {
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 13f; gravity = Gravity.CENTER
+            setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
+        }
+        frame.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        box.addView(frame, LinearLayout.LayoutParams(widthPx, (widthPx / s.aspect.value).toInt()))
+        surfaceView = sv
+        statusView = status
+
+        // Bottom bar: navigation + resize handle.
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        bottom.addView(label("◁") { s.key("back") })
+        bottom.addView(label("○") { s.key("home") })
+        bottom.addView(label("▢") { s.key("recents") })
+        bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val handle = label("⇲") {}
+        handle.setOnTouchListener(object : View.OnTouchListener {
+            var sx = 0f; var sw = 0
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sw = widthPx }
+                    MotionEvent.ACTION_MOVE -> {
+                        val maxW = (resources.displayMetrics.widthPixels * 0.9f).toInt()
+                        widthPx = (sw + (e.rawX - sx).toInt()).coerceIn(dp(160f), maxW)
+                        resize(s.aspect.value)
+                    }
+                }
+                return true
+            }
+        })
+        bottom.addView(handle)
+        box.addView(bottom)
+
+        val params = WindowManager.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            // Not focusable: the rest of the tablet keeps working normally around it.
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(24f); y = dp(80f) }
+        wm.addView(box, params)
+        root = box
+        lp = params
+
+        scope.launch { s.aspect.collect { resize(it) } }
+        scope.launch {
+            s.showing.collect { live -> statusView?.visibility = if (live) View.GONE else View.VISIBLE }
+        }
+        scope.launch { s.status.collect { statusView?.text = it } }
+        scope.launch { s.ended.collect { if (it) stopSelf() } }
+    }
+
+    private fun resize(aspect: Float) {
+        val sv = surfaceView ?: return
+        val frame = sv.parent as? View ?: return
+        frame.layoutParams = frame.layoutParams.apply {
+            width = widthPx
+            height = (widthPx / aspect).toInt()
+        }
+        frame.requestLayout()
+        val r = root ?: return
+        val p = lp ?: return
+        try { getSystemService(WindowManager::class.java).updateViewLayout(r, p) } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        root?.let { try { getSystemService(WindowManager::class.java).removeView(it) } catch (_: Exception) {} }
+        root = null
         super.onDestroy()
     }
 }

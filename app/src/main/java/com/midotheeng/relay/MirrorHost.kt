@@ -172,7 +172,7 @@ class MirrorService : Service() {
                 if (!canControl) {
                     c.send(Mirror.T_INFO, JSONObject().put("msg", "View only: turn on “Relay: send what I copy” in this phone's Accessibility settings to control it.").toString().toByteArray())
                 }
-                main.post { startCapture() }
+                startCapture()
                 readControls(c)
                 break
             }
@@ -195,7 +195,13 @@ class MirrorService : Service() {
                 when (type) {
                     Mirror.T_CONTROL -> {
                         val j = try { JSONObject(String(data)) } catch (_: Exception) { continue }
-                        ClipWatchService.instance?.control(j)
+                        if (j.optString("t") == "sync") {
+                            try {
+                                codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                            } catch (_: Exception) {}
+                        } else {
+                            ClipWatchService.instance?.control(j)
+                        }
                     }
                     Mirror.T_BYE -> break
                 }
@@ -248,7 +254,10 @@ class MirrorService : Service() {
             pump(c, ch)
         } catch (e: Exception) {
             Log.w(TAG, "capture", e)
-            stopAll()
+            try {
+                ch.send(Mirror.T_INFO, JSONObject().put("msg", "The phone couldn't start sharing: ${e.message ?: e.javaClass.simpleName}").toString().toByteArray())
+            } catch (_: Exception) {}
+            main.post { stopAll() }
         }
     }
 
@@ -283,6 +292,11 @@ class MirrorService : Service() {
     /** Phone rotated: new picture size, same session. */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        thread(name = "mirror-rotate") { onRotated() }
+    }
+
+    @Synchronized
+    private fun onRotated() {
         val d = display ?: return
         val ch = chan ?: return
         val (ww, hh, dpi) = screenSize()

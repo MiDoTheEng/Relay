@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Floating phone window over other apps (optional, asked when you tap Float). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:name=".RelayApp"
@@ -80,6 +82,10 @@
             android:exported="false"
             android:taskAffinity=""
             android:theme="@style/Theme.Relay.Transparent" />
+
+        <service
+            android:name=".MirrorFloatService"
+            android:exported="false" />
 
         <service
             android:name=".MirrorService"
