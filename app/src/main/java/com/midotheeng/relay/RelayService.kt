@@ -90,6 +90,12 @@ class RelayService : Service() {
             } catch (_: Exception) {}
         }
 
+        /** Asks another device to share its screen with this one. */
+        fun requestMirror(ctx: Context, peerId: String) {
+            instance?.let { s -> s.sender.execute { s.deliver(s.header("mirror_req"), ByteArray(0), only = peerId) }; return }
+            start(ctx)
+        }
+
         fun ring(ctx: Context, peerId: String) {
             instance?.let { s -> s.sender.execute { s.doRing(peerId) }; return }
             try {
@@ -472,6 +478,7 @@ class RelayService : Service() {
                     try { getSystemService(NotificationManager::class.java).cancel(mirrorId(h.optString("key"))) } catch (_: Exception) {}
                 }
                 "ring" -> { file.delete(); if (ageSec < 120) startRing(from) }
+                "mirror_req" -> { file.delete(); if (ageSec < 60) MirrorService.ask(this, from) }
                 else -> file.delete()
             }
         } catch (e: Exception) {
@@ -655,7 +662,7 @@ class RelayService : Service() {
 
     // ---------- sending ----------
 
-    private fun header(type: String): JSONObject {
+    internal fun header(type: String): JSONObject {
         val (bat, chg) = Util.battery(this)
         return JSONObject().put("type", type).put("from", prefs.deviceName).put("id", prefs.deviceId)
             .put("bat", bat).put("chg", chg).put("msg", UUID.randomUUID().toString())
@@ -669,7 +676,7 @@ class RelayService : Service() {
      * Sends to every linked device (or only [only]): straight over Wi-Fi when possible,
      * otherwise over the internet. Returns the names of the devices it reached.
      */
-    private fun deliver(header: JSONObject, body: ByteArray, only: String? = null): List<String> =
+    internal fun deliver(header: JSONObject, body: ByteArray, only: String? = null): List<String> =
         deliverStream(header, body.size.toLong(), only) { ByteArrayInputStream(body) }
 
     private fun deliverStream(header: JSONObject, size: Long, only: String? = null, open: () -> java.io.InputStream): List<String> {

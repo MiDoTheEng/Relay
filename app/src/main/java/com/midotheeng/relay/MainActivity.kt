@@ -340,6 +340,7 @@ private fun DevicesCard(peers: List<Peer>, now: Long, onAdd: () -> Unit) {
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
+                    TextButton(onClick = { MirrorActivity.open(ctx, p.id) }) { Text("Screen") }
                     TextButton(onClick = { RelayService.ring(ctx, p.id) }) { Text("Ring") }
                 }
             }

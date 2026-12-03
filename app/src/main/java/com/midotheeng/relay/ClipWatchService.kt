@@ -28,6 +28,10 @@ class ClipWatchService : AccessibilityService() {
     companion object {
         private const val TAG = "RelayClip"
 
+        /** Set while Android has the service running; used to control this device from another one. */
+        @Volatile var instance: ClipWatchService? = null
+            private set
+
         fun isOn(ctx: Context): Boolean {
             val s = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
             val full = "${ctx.packageName}/${ClipWatchService::class.java.name}"
@@ -57,6 +61,7 @@ class ClipWatchService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         AutoLog.connected.value = true
         AutoLog.add("Auto-send is on and listening")
         RelayService.start(this)
@@ -242,11 +247,13 @@ class ClipWatchService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
         AutoLog.connected.value = false
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        instance = null
         AutoLog.connected.value = false
         removeOverlay()
         super.onDestroy()
@@ -254,4 +261,68 @@ class ClipWatchService : AccessibilityService() {
 
     @Suppress("unused")
     private fun clipboard() = getSystemService(ClipboardManager::class.java)
+
+    // ---------- remote control (from the screen window on another device) ----------
+
+    private fun screenPx(): Pair<Float, Float> {
+        val dm = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        getSystemService(android.hardware.display.DisplayManager::class.java)
+            .getDisplay(android.view.Display.DEFAULT_DISPLAY).getRealMetrics(dm)
+        return dm.widthPixels.toFloat() to dm.heightPixels.toFloat()
+    }
+
+    private fun gesture(points: List<Pair<Float, Float>>, durationMs: Long) {
+        if (points.isEmpty()) return
+        val (w, h) = screenPx()
+        val path = android.graphics.Path()
+        path.moveTo(points[0].first * w, points[0].second * h)
+        points.drop(1).forEach { path.lineTo(it.first * w, it.second * h) }
+        val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(1, 5000))
+        dispatchGesture(android.accessibilityservice.GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun typeText(s: String) {
+        val node = rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val current = if (node.isShowingHintText) "" else node.text?.toString() ?: ""
+        val args = android.os.Bundle().apply {
+            putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + s)
+        }
+        node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /** Runs one control command: tap, long press, swipe, a navigation key, or typing. */
+    fun control(j: org.json.JSONObject) {
+        main.post {
+            try {
+                when (j.optString("t")) {
+                    "tap" -> gesture(listOf(j.optDouble("x").toFloat() to j.optDouble("y").toFloat()), 60)
+                    "long" -> gesture(listOf(j.optDouble("x").toFloat() to j.optDouble("y").toFloat()), j.optLong("d", 700).coerceIn(500, 3000))
+                    "swipe" -> {
+                        val a = j.optJSONArray("p") ?: return@post
+                        val pts = (0 until a.length()).map { i ->
+                            val p = a.getJSONArray(i); p.getDouble(0).toFloat() to p.getDouble(1).toFloat()
+                        }
+                        gesture(pts, j.optLong("d", 300).coerceIn(80, 3000))
+                    }
+                    "key" -> performGlobalAction(
+                        when (j.optString("k")) {
+                            "back" -> GLOBAL_ACTION_BACK
+                            "home" -> GLOBAL_ACTION_HOME
+                            "recents" -> GLOBAL_ACTION_RECENTS
+                            "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+                            else -> return@post
+                        }
+                    )
+                    "text" -> typeText(j.optString("s"))
+                    "enter" -> if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+                            ?.performAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "control", e)
+            }
+        }
+    }
 }
